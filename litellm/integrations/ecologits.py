@@ -219,8 +219,8 @@ class EcoLogitsLogger(CustomLogger):
         self._sdk = sdk_loader()
         if self._sdk is None:
             verbose_logger.warning(
-                "Missing ecologits package. Run `pip install 'litellm[ecologits]'` to "
-                "emit EcoLogits impact data. Calls will be logged without enrichment."
+                "Missing ecologits package (requires Python 3.11+). Run `pip install 'litellm[ecologits]'` "
+                "to emit EcoLogits impact data. Calls will be logged without enrichment."
             )
 
     async def async_logging_hook(self, kwargs: dict, result: object, call_type: str) -> tuple[dict, object]:
