@@ -1,5 +1,5 @@
 import datetime
-from typing import Any, Dict, Final, List, Tuple
+from typing import Any, Final
 
 import pytest
 from prometheus_client import REGISTRY
@@ -52,13 +52,13 @@ def _make_kwargs(
     *,
     model: str = "gpt-4o",
     provider: str = "openai",
-    metadata: Dict[str, Any] | None = None,
-    model_info: Dict[str, Any] | None = None,
-    top_level_model_info: Dict[str, Any] | None = None,
-    standard_logging_object: Dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+    model_info: dict[str, Any] | None = None,
+    top_level_model_info: dict[str, Any] | None = None,
+    standard_logging_object: dict[str, Any] | None = None,
     start_time: datetime.datetime | None = None,
     end_time: datetime.datetime | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build a kwargs dict shaped like what the proxy hands to async_logging_hook.
 
     ``model_info`` is placed under ``litellm_params.metadata.model_info`` —
@@ -70,10 +70,10 @@ def _make_kwargs(
         start_time = datetime.datetime(2026, 5, 5, 12, 0, 0)
     if end_time is None:
         end_time = start_time + datetime.timedelta(milliseconds=750)
-    md: Dict[str, Any] = dict(metadata or {})
+    md: dict[str, Any] = dict(metadata or {})
     if model_info is not None:
         md["model_info"] = model_info
-    kwargs: Dict[str, Any] = {
+    kwargs: dict[str, Any] = {
         "model": model,
         "custom_llm_provider": provider,
         "start_time": start_time,
@@ -109,12 +109,11 @@ def _counter_value(metric_name: str, **labels: str) -> float:
     return REGISTRY.get_sample_value(metric_name, labels) or 0.0
 
 
-def _stub_sdk(llm_impacts) -> EcoLogitsSdk:
-    """A stubbed SDK bundle around a caller-provided llm_impacts function."""
-    from ecologits.model_repository import models
+def _stub_sdk(text_impacts) -> EcoLogitsSdk:
+    """A stubbed SDK bundle around a caller-provided text_impacts function."""
     from ecologits.tracers.utils import PROVIDER_CONFIG_MAP
 
-    return EcoLogitsSdk(llm_impacts=llm_impacts, models=models, provider_config=PROVIDER_CONFIG_MAP)
+    return EcoLogitsSdk(text_impacts=text_impacts, provider_config=PROVIDER_CONFIG_MAP)
 
 
 # ---------------------------------------------------------------------------
@@ -127,17 +126,21 @@ def test_build_payload_extracts_required_fields():
     kwargs = _make_kwargs(model="claude-sonnet-4-5", provider="anthropic")
     response = _make_response(completion_tokens=128)
 
-    payload = logger._build_payload(kwargs=kwargs, result=response, sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=response)
 
     assert payload is not None
     assert payload.provider == "anthropic"
-    assert payload.model_name == "claude-sonnet-4-5"
+    assert payload.candidates == ("anthropic/claude-sonnet-4-5",)
+    assert payload.input_tokens == 10
     assert payload.output_token_count == 128
     assert payload.request_latency == pytest.approx(0.75)
+    assert payload.cache_read_tokens is None
+    assert payload.cache_write_tokens is None
     assert payload.to_dict() == {
         "provider": "anthropic",
-        "model_name": "claude-sonnet-4-5",
-        "output_token_count": 128,
+        "model_name": None,
+        "input_tokens": 10,
+        "output_tokens": 128,
         "request_latency": 0.75,
     }
 
@@ -146,46 +149,59 @@ def test_build_payload_maps_litellm_provider_to_ecologits_provider():
     logger = EcoLogitsLogger()
     kwargs = _make_kwargs(model="codestral-latest", provider="mistral")
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
     assert payload is not None
     assert payload.provider == "mistralai"
-    assert payload.model_name == "codestral-latest"
+    assert payload.candidates == ("mistralai/codestral-latest",)
 
 
-def test_build_payload_strips_registered_provider_prefix():
-    """litellm model strings carry a provider prefix; only that exact segment
-    is stripped. Hub ids with their own slashes keep their first segment."""
-    logger = EcoLogitsLogger()
-    prefixed = logger._build_payload(
-        kwargs=_make_kwargs(model="openai/gpt-4o"), result=_make_response(), sdk=logger._sdk
-    )
-    hub_prefixed = logger._build_payload(
-        kwargs=_make_kwargs(model="huggingface/databricks/dbrx-instruct", provider="huggingface"),
-        result=_make_response(),
-        sdk=logger._sdk,
-    )
-    bare_hub_id = logger._build_payload(
-        kwargs=_make_kwargs(model="databricks/dbrx-instruct", provider="huggingface"),
-        result=_make_response(),
-        sdk=logger._sdk,
-    )
+def test_build_candidates_shapes_namespaced_ids():
+    """Only a litellm-provider prefix is stripped; a bare name is namespaced
+    with the hosting service; a developer-namespaced id (mistral-hosted
+    third-party model) is kept whole; the transform is idempotent."""
+    assert EcoLogitsLogger._build_candidates(
+        model="openai/gpt-4o", result=None, hosting_provider="openai"
+    ) == ("openai/gpt-4o",)
+    assert EcoLogitsLogger._build_candidates(
+        model="gpt-4o", result=None, hosting_provider="openai"
+    ) == ("openai/gpt-4o",)
+    assert EcoLogitsLogger._build_candidates(
+        model="mistral/mistral-large-latest", result=None, hosting_provider="mistralai"
+    ) == ("mistralai/mistral-large-latest",)
+    assert EcoLogitsLogger._build_candidates(
+        model="zai/glm-5.3", result=None, hosting_provider="mistralai"
+    ) == ("zai/glm-5.3",)
+    assert EcoLogitsLogger._build_candidates(
+        model="team-finetune-alias", result=None, hosting_provider="openai"
+    ) == ("openai/team-finetune-alias",)
 
-    assert prefixed is not None and prefixed.model_name == "gpt-4o"
-    assert hub_prefixed is not None and hub_prefixed.model_name == "databricks/dbrx-instruct"
-    assert bare_hub_id is not None and bare_hub_id.model_name == "databricks/dbrx-instruct"
+
+def test_build_candidates_dedupes_response_model():
+    """The model id echoed on the response is a second candidate after the
+    kwargs model, and duplicates are dropped."""
+    response = _make_response(model="gpt-4o")
+    kwargs_model = EcoLogitsLogger._build_candidates(
+        model="team-finetune-alias", result=response, hosting_provider="openai"
+    )
+    assert kwargs_model == ("openai/team-finetune-alias", "openai/gpt-4o")
+
+    same_model = EcoLogitsLogger._build_candidates(
+        model="gpt-4o", result=response, hosting_provider="openai"
+    )
+    assert same_model == ("openai/gpt-4o",)
 
 
 def test_build_payload_falls_back_to_response_model_id():
     """When kwargs["model"] carries a router alias the model id echoed on the
-    response can still resolve."""
+    response is tried as the second candidate."""
     logger = EcoLogitsLogger()
     kwargs = _make_kwargs(model="team-finetune-alias")
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(model="gpt-4o"), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response(model="gpt-4o"))
 
     assert payload is not None
-    assert payload.model_name == "gpt-4o"
+    assert payload.candidates == ("openai/team-finetune-alias", "openai/gpt-4o")
 
 
 def test_build_payload_returns_none_for_unmapped_provider():
@@ -193,7 +209,7 @@ def test_build_payload_returns_none_for_unmapped_provider():
     carries first-party vendor architectures."""
     logger = EcoLogitsLogger()
 
-    payload = logger._build_payload(kwargs=_make_kwargs(provider="bedrock"), result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=_make_kwargs(provider="bedrock"), result=_make_response())
 
     assert payload is None
 
@@ -203,7 +219,7 @@ def test_build_payload_returns_none_when_provider_missing():
     kwargs = _make_kwargs(provider="")
     kwargs["custom_llm_provider"] = None
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
     assert payload is None
 
@@ -212,29 +228,33 @@ def test_build_payload_returns_none_when_response_lacks_usage():
     logger = EcoLogitsLogger()
     response = litellm.ModelResponse()  # no usage assigned
 
-    payload = logger._build_payload(kwargs=_make_kwargs(), result=response, sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=_make_kwargs(), result=response)
 
     assert payload is None
 
 
-def test_build_payload_returns_none_when_timing_missing():
+def test_build_payload_builds_without_timing():
+    """Missing timing no longer skips the payload: text_impacts estimates the
+    generation latency itself when request_latency is None."""
     logger = EcoLogitsLogger()
     kwargs = _make_kwargs()
     kwargs.pop("end_time")
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
-    assert payload is None
+    assert payload is not None
+    assert payload.request_latency is None
+    assert "request_latency" not in payload.to_dict()
 
 
-def test_build_payload_returns_none_when_model_not_in_registry():
-    logger = EcoLogitsLogger()
+def test_request_latency_guard_rejects_zero_and_non_finite():
+    """A zero-length call and a non-finite delta both yield None — the SDK
+    raises ValueError on a non-positive or non-finite request_latency."""
+    zero_kwargs = _make_kwargs(end_time=_make_kwargs()["start_time"])
+    assert EcoLogitsLogger._extract_request_latency_seconds(zero_kwargs) is None
 
-    payload = logger._build_payload(
-        kwargs=_make_kwargs(model="gpt-not-real"), result=_make_response(), sdk=logger._sdk
-    )
-
-    assert payload is None
+    nan_kwargs = _make_kwargs(start_time=0, end_time=float("nan"))
+    assert EcoLogitsLogger._extract_request_latency_seconds(nan_kwargs) is None
 
 
 # ---------------------------------------------------------------------------
@@ -248,10 +268,10 @@ def test_zone_resolution_from_nested_model_info_wins_over_default():
     logger = EcoLogitsLogger(default_electricity_mix_zone="WOR")
     kwargs = _make_kwargs(model_info={ECOLOGITS_ZONE_METADATA_KEY: "FRA"})
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
     assert payload is not None
-    assert payload.electricity_mix_zone == "FRA"
+    assert payload.datacenter_location == "FRA"
 
 
 def test_zone_resolution_from_top_level_model_info_also_works():
@@ -260,10 +280,10 @@ def test_zone_resolution_from_top_level_model_info_also_works():
     logger = EcoLogitsLogger(default_electricity_mix_zone="WOR")
     kwargs = _make_kwargs(top_level_model_info={ECOLOGITS_ZONE_METADATA_KEY: "DEU"})
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
     assert payload is not None
-    assert payload.electricity_mix_zone == "DEU"
+    assert payload.datacenter_location == "DEU"
 
 
 def test_zone_resolution_top_level_wins_when_both_populated():
@@ -274,31 +294,31 @@ def test_zone_resolution_top_level_wins_when_both_populated():
         top_level_model_info={ECOLOGITS_ZONE_METADATA_KEY: "FRA"},
     )
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
     assert payload is not None
-    assert payload.electricity_mix_zone == "FRA"
+    assert payload.datacenter_location == "FRA"
 
 
 def test_zone_resolution_falls_back_to_env_var(monkeypatch):
     monkeypatch.setenv("ECOLOGITS_ELECTRICITY_MIX_ZONE", "DEU")
     logger = EcoLogitsLogger()
 
-    payload = logger._build_payload(kwargs=_make_kwargs(), result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=_make_kwargs(), result=_make_response())
 
     assert payload is not None
-    assert payload.electricity_mix_zone == "DEU"
+    assert payload.datacenter_location == "DEU"
 
 
 def test_zone_omitted_when_neither_model_info_nor_env_set(monkeypatch):
     monkeypatch.delenv("ECOLOGITS_ELECTRICITY_MIX_ZONE", raising=False)
     logger = EcoLogitsLogger()
 
-    payload = logger._build_payload(kwargs=_make_kwargs(), result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=_make_kwargs(), result=_make_response())
 
     assert payload is not None
-    assert payload.electricity_mix_zone is None
-    assert "electricity_mix_zone" not in payload.to_dict()
+    assert payload.datacenter_location is None
+    assert "datacenter_location" not in payload.to_dict()
 
 
 def test_zone_ignored_when_set_only_under_litellm_params_metadata():
@@ -308,10 +328,10 @@ def test_zone_ignored_when_set_only_under_litellm_params_metadata():
     logger = EcoLogitsLogger(default_electricity_mix_zone="WOR")
     kwargs = _make_kwargs(metadata={ECOLOGITS_ZONE_METADATA_KEY: "ITA"})
 
-    payload = logger._build_payload(kwargs=kwargs, result=_make_response(), sdk=logger._sdk)
+    payload = logger._build_payload(kwargs=kwargs, result=_make_response())
 
     assert payload is not None
-    assert payload.electricity_mix_zone == "WOR"
+    assert payload.datacenter_location == "WOR"
 
 
 # ---------------------------------------------------------------------------
@@ -339,10 +359,11 @@ async def test_async_logging_hook_enriches_litellm_params_metadata_on_success():
     enriched = new_kwargs["litellm_params"]["metadata"][ECOLOGITS_KWARGS_RESULT_KEY]
     assert enriched["ecologits_payload"] == {
         "provider": "openai",
-        "model_name": "gpt-4o",
-        "output_token_count": 64,
+        "model_name": "openai/gpt-4o",
+        "input_tokens": 10,
+        "output_tokens": 64,
         "request_latency": 0.75,
-        "electricity_mix_zone": "FRA",
+        "datacenter_location": "FRA",
     }
     impacts = enriched["impacts"]
     for field in ECOLOGITS_IMPACT_FIELDS:
@@ -424,7 +445,7 @@ async def test_async_logging_hook_increments_prometheus_for_range_shape():
 
     zone = "FRA"
     common = dict(
-        model="gpt-4o",
+        model="openai/gpt-4o",
         custom_llm_provider="openai",
         electricity_mix_zone=zone,
     )
@@ -461,7 +482,7 @@ async def test_async_logging_hook_increments_prometheus_for_deterministic_shape(
 
     zone = "DEU"
     common = dict(
-        model="command-a-03-2025",
+        model="cohere/command-a-03-2025",
         custom_llm_provider="cohere",
         electricity_mix_zone=zone,
     )
@@ -471,7 +492,7 @@ async def test_async_logging_hook_increments_prometheus_for_deterministic_shape(
     }
 
     kwargs = _make_kwargs(
-        model="command-a-03-2025", provider="cohere", model_info={ECOLOGITS_ZONE_METADATA_KEY: zone}
+        model="cohere/command-a-03-2025", provider="cohere", model_info={ECOLOGITS_ZONE_METADATA_KEY: zone}
     )
     await logger.async_logging_hook(
         kwargs=kwargs, result=_make_response(), call_type="completion"
@@ -493,7 +514,7 @@ async def test_async_logging_hook_labels_unconfigured_zone_with_provider_datacen
     logger = EcoLogitsLogger()
 
     labels = dict(
-        model="gpt-4o",
+        model="openai/gpt-4o",
         custom_llm_provider="openai",
         electricity_mix_zone="USA",
         bound="min",
@@ -582,14 +603,222 @@ async def test_async_logging_hook_is_noop_without_sdk():
 async def test_async_logging_hook_skips_when_payload_incomplete():
     logger = EcoLogitsLogger()
 
-    kwargs = _make_kwargs()
-    kwargs.pop("end_time")  # makes latency unresolvable
+    response = litellm.ModelResponse()  # no usage: no token counts
 
     new_kwargs, _ = await logger.async_logging_hook(
-        kwargs=kwargs, result=_make_response(), call_type="completion"
+        kwargs=_make_kwargs(), result=response, call_type="completion"
     )
 
     assert ECOLOGITS_KWARGS_RESULT_KEY not in new_kwargs["litellm_params"]["metadata"]
+
+
+# ---------------------------------------------------------------------------
+# Candidate retry — model-not-registered advances, other errors stop
+# ---------------------------------------------------------------------------
+
+
+def _impacts_stub(calls: list[tuple[str, dict[str, Any]]], outputs: list[Any]):
+    """A text_impacts double that records (model_name, kwargs) per call and
+    answers each call with the next entry of ``outputs``."""
+
+    def _stub(**kwargs: Any) -> Any:
+        calls.append((kwargs["model_name"], kwargs))
+        return outputs[min(len(calls), len(outputs)) - 1]
+
+    return _stub
+
+
+@pytest.mark.asyncio
+async def test_async_logging_hook_retries_next_candidate_on_model_not_registered():
+    """Candidate 1 is unregistered, candidate 2 estimates: the winner's
+    namespaced id lands in the metadata payload."""
+    from ecologits.impacts.modeling import GWP, Energy
+    from ecologits.status_messages import ModelNotRegisteredError
+    from ecologits.tracers.utils import ImpactsOutput
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    outputs = [
+        ImpactsOutput(errors=[ModelNotRegisteredError(message="nope")]),
+        ImpactsOutput(
+            energy=Energy(value=1.5e-05, unit="kWh"),
+            gwp=GWP(value=2e-06, unit="kgCO2eq"),
+        ),
+    ]
+    logger = EcoLogitsLogger(sdk_loader=lambda: _stub_sdk(_impacts_stub(calls, outputs)))
+
+    kwargs = _make_kwargs(model="team-finetune-alias")
+    result = _make_response(model="gpt-4o")
+    new_kwargs, _ = await logger.async_logging_hook(
+        kwargs=kwargs, result=result, call_type="completion"
+    )
+
+    assert [name for name, _ in calls] == ["openai/team-finetune-alias", "openai/gpt-4o"]
+    enriched = new_kwargs["litellm_params"]["metadata"][ECOLOGITS_KWARGS_RESULT_KEY]
+    assert enriched["ecologits_payload"]["model_name"] == "openai/gpt-4o"
+
+
+@pytest.mark.asyncio
+async def test_async_logging_hook_stops_retrying_on_zone_error():
+    """A zone-not-registered error is not a registration miss: iteration must
+    stop instead of burning the remaining candidates."""
+    from ecologits.status_messages import ZoneNotRegisteredError
+    from ecologits.tracers.utils import ImpactsOutput
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    outputs = [ImpactsOutput(errors=[ZoneNotRegisteredError(message="bad zone")])]
+    logger = EcoLogitsLogger(sdk_loader=lambda: _stub_sdk(_impacts_stub(calls, outputs)))
+
+    kwargs = _make_kwargs(model="team-finetune-alias")
+    result = _make_response(model="gpt-4o")
+    new_kwargs, _ = await logger.async_logging_hook(
+        kwargs=kwargs, result=result, call_type="completion"
+    )
+
+    assert [name for name, _ in calls] == ["openai/team-finetune-alias"]
+    assert ECOLOGITS_KWARGS_RESULT_KEY not in new_kwargs["litellm_params"]["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_async_logging_hook_skips_enrichment_when_sdk_raises_value_error():
+    """An out-of-contract ValueError is contained: debug-level skip, no
+    enrichment, nothing propagates."""
+    def _reject(**_kwargs: Any) -> Any:
+        raise ValueError("input_tokens must be a non-negative integer.")
+
+    logger = EcoLogitsLogger(sdk_loader=lambda: _stub_sdk(_reject))
+
+    new_kwargs, new_result = await logger.async_logging_hook(
+        kwargs=_make_kwargs(), result=_make_response(), call_type="completion"
+    )
+
+    assert ECOLOGITS_KWARGS_RESULT_KEY not in new_kwargs["litellm_params"]["metadata"]
+    assert new_result is not None
+
+
+@pytest.mark.asyncio
+async def test_async_logging_hook_skips_when_all_candidates_unregistered():
+    """Exhausting every candidate without a registration leaves the call
+    unenriched."""
+    from ecologits.status_messages import ModelNotRegisteredError
+    from ecologits.tracers.utils import ImpactsOutput
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    outputs = [ImpactsOutput(errors=[ModelNotRegisteredError(message="nope")])]
+    logger = EcoLogitsLogger(sdk_loader=lambda: _stub_sdk(_impacts_stub(calls, outputs)))
+
+    kwargs = _make_kwargs(model="team-finetune-alias")
+    result = _make_response(model="gpt-4o")
+    new_kwargs, _ = await logger.async_logging_hook(
+        kwargs=kwargs, result=result, call_type="completion"
+    )
+
+    assert len(calls) == 2
+    assert ECOLOGITS_KWARGS_RESULT_KEY not in new_kwargs["litellm_params"]["metadata"]
+
+
+# ---------------------------------------------------------------------------
+# Cache-token extraction
+# ---------------------------------------------------------------------------
+
+
+def _usage_with_cache(prompt_tokens: int, completion_tokens: int, cached: int | None, cache_write: int | None):
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    if cached is not None or cache_write is not None:
+        usage["prompt_tokens_details"] = {
+            "cached_tokens": cached or 0,
+            "cache_write_tokens": cache_write or 0,
+        }
+    return usage
+
+
+def test_build_payload_passes_cache_tokens_from_prompt_tokens_details():
+    """OpenAI shape: cached tokens ride on usage.prompt_tokens_details and map
+    to text_impacts' cache_read_tokens / cache_write_tokens."""
+    logger = EcoLogitsLogger()
+    response = litellm.ModelResponse()
+    response.usage = litellm.Usage(**_usage_with_cache(prompt_tokens=10, completion_tokens=8, cached=4, cache_write=2))
+
+    payload = logger._build_payload(kwargs=_make_kwargs(), result=response)
+
+    assert payload is not None
+    assert payload.input_tokens == 10
+    assert payload.cache_read_tokens == 4
+    assert payload.cache_write_tokens == 2
+    assert payload.to_dict()["cache_read_tokens"] == 4
+    assert payload.to_dict()["cache_write_tokens"] == 2
+
+
+def test_build_payload_drops_cache_tokens_exceeding_input_tokens():
+    """The SDK raises ValueError when cache reads + writes exceed input_tokens;
+    litellm normalization guarantees they fit, so a violation means the
+    provider reported junk — drop both to unknown instead of failing."""
+    logger = EcoLogitsLogger()
+    response = litellm.ModelResponse()
+    response.usage = litellm.Usage(**_usage_with_cache(prompt_tokens=10, completion_tokens=8, cached=8, cache_write=8))
+
+    payload = logger._build_payload(kwargs=_make_kwargs(), result=response)
+
+    assert payload is not None
+    assert payload.input_tokens == 10
+    assert payload.cache_read_tokens is None
+    assert payload.cache_write_tokens is None
+    payload_dict = payload.to_dict()
+    assert "cache_read_tokens" not in payload_dict
+    assert "cache_write_tokens" not in payload_dict
+
+
+def test_build_payload_ignores_non_integer_cache_tokens():
+    """Float/negative values are junk; they must degrade to None, never reach
+    the SDK. A dict-shaped usage bypasses pydantic coercion, exercising the
+    extractor's own normalization."""
+    logger = EcoLogitsLogger()
+    response = {
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "total_tokens": 18,
+            "prompt_tokens_details": {"cached_tokens": 1.5, "cache_write_tokens": -3},
+        }
+    }
+
+    payload = logger._build_payload(kwargs=_make_kwargs(), result=response)
+
+    assert payload is not None
+    assert payload.input_tokens == 10
+    assert payload.cache_read_tokens is None
+    assert payload.cache_write_tokens is None
+
+
+# ---------------------------------------------------------------------------
+# google hosting-service alias for the Prometheus zone label
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_logging_hook_labels_gemini_zone_via_google_alias():
+    """PROVIDER_CONFIG_MAP is keyed by internal ids, so the hosting-service
+    name 'google' must alias to 'google_genai' for the unconfigured-zone label
+    (google_genai -> USA) instead of falling back to WOR."""
+    logger = EcoLogitsLogger()
+
+    labels = dict(
+        model="google/gemini-2.5-flash",
+        custom_llm_provider="gemini",
+        electricity_mix_zone="USA",
+        bound="min",
+    )
+    before = _counter_value("litellm_ecologits_energy_kwh_total", **labels)
+
+    kwargs = _make_kwargs(model="gemini-2.5-flash", provider="gemini")
+    await logger.async_logging_hook(
+        kwargs=kwargs, result=_make_response(), call_type="completion"
+    )
+
+    assert _counter_value("litellm_ecologits_energy_kwh_total", **labels) - before > 0
 
 
 # ---------------------------------------------------------------------------
@@ -652,7 +881,7 @@ async def test_runs_before_downstream_callbacks_in_pipeline():
     all other gateway callbacks" — verified through litellm's actual
     callback pipeline.
     """
-    seen_by_downstream: List[Tuple[Dict[str, Any], Any]] = []
+    seen_by_downstream: list[tuple[dict[str, Any], Any]] = []
 
     class RecordingDownstreamLogger(CustomLogger):
         async def async_logging_hook(self, kwargs, result, call_type):

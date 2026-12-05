@@ -47,9 +47,10 @@ at worst the call is logged without ecologits enrichment.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 import litellm
@@ -58,10 +59,10 @@ from litellm.integrations.custom_logger import CustomLogger
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
-    from prometheus_client import Counter
 
-    from ecologits.model_repository import ModelRepository
-    from ecologits.tracers.utils import ImpactsOutput, _ProviderConfig as EcoLogitsProviderConfig
+    from ecologits.tracers.utils import ImpactsOutput
+    from ecologits.tracers.utils import _ProviderConfig as EcoLogitsProviderConfig
+    from prometheus_client import Counter
 
 ECOLOGITS_ZONE_METADATA_KEY = "ecologits_electricity_mix_zone"
 ECOLOGITS_KWARGS_RESULT_KEY = "ecologits"
@@ -74,12 +75,13 @@ ECOLOGITS_PROMETHEUS_LABELS = (
     "bound",  # one of "value" | "min" | "max"
 )
 
-# litellm custom_llm_provider -> ecologits provider name. Strictly first-party
-# vendors: the SDK registry only carries vendor-published architectures, so
-# marketplaces serving third-party weights (azure_ai, groq, together_ai,
-# openrouter, bedrock, ollama, ...) are skipped instead of being billed to
-# another vendor's factors. azure (Azure OpenAI) is excluded too because the
-# model name alone cannot guarantee OpenAI weights on every deployment.
+# litellm custom_llm_provider -> ecologits hosting-service name (the `provider`
+# argument of text_impacts). Strictly first-party vendors: the SDK registry only
+# carries vendor-published architectures, so marketplaces serving third-party
+# weights (azure_ai, groq, together_ai, openrouter, bedrock, ollama, ...) are
+# skipped instead of being billed to another vendor's factors. azure (Azure
+# OpenAI) is excluded too because the model name alone cannot guarantee OpenAI
+# weights on every deployment.
 ECOLOGITS_PROVIDER_MAP: dict[str, str] = {
     "openai": "openai",
     "anthropic": "anthropic",
@@ -87,11 +89,14 @@ ECOLOGITS_PROVIDER_MAP: dict[str, str] = {
     "codestral": "mistralai",
     "cohere": "cohere",
     "cohere_chat": "cohere",
-    "vertex_ai": "google_genai",
-    "vertex_ai_beta": "google_genai",
-    "gemini": "google_genai",
-    "huggingface": "huggingface_hub",
+    "vertex_ai": "google",
+    "vertex_ai_beta": "google",
+    "gemini": "google",
 }
+
+# ecologits hosting-service name -> key of the SDK's PROVIDER_CONFIG_MAP, which
+# still uses internal provider ids. Names other than "google" match directly.
+_PROVIDER_CONFIG_KEYS: dict[str, str] = {"google": "google_genai"}
 
 ECOLOGITS_IMPACT_FIELDS: tuple[str, ...] = ("energy", "gwp", "adpe", "pe", "wcf", "usage", "embodied")
 
@@ -105,14 +110,18 @@ ECOLOGITS_IMPACTS = (
 )
 
 
-class _LLMImpactsFunction(Protocol):
+class _TextImpactsFunction(Protocol):
     def __call__(
         self,
-        provider: str,
         model_name: str,
-        output_token_count: int,
-        request_latency: float,
-        electricity_mix_zone: str | None = None,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        provider: str | None = None,
+        cache_read_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
+        datacenter_location: str | None = None,
+        request_latency: float | None = None,
     ) -> ImpactsOutput: ...
 
 
@@ -124,37 +133,46 @@ class EcoLogitsSdk:
     the package is not installed (the callback then logs without enrichment).
     """
 
-    llm_impacts: _LLMImpactsFunction
-    models: ModelRepository
+    text_impacts: _TextImpactsFunction
     provider_config: Mapping[str, EcoLogitsProviderConfig]
 
 
 def _load_ecologits_sdk() -> EcoLogitsSdk | None:
     try:
-        from ecologits.model_repository import models
-        from ecologits.tracers.utils import PROVIDER_CONFIG_MAP, llm_impacts
+        from ecologits.estimations.text import text_impacts
+        from ecologits.tracers.utils import PROVIDER_CONFIG_MAP
     except ImportError:
         return None
-    return EcoLogitsSdk(llm_impacts=llm_impacts, models=models, provider_config=PROVIDER_CONFIG_MAP)
+    return EcoLogitsSdk(text_impacts=text_impacts, provider_config=PROVIDER_CONFIG_MAP)
 
 
 @dataclass(frozen=True, slots=True)
 class _CallPayload:
     provider: str
-    model_name: str
+    model_name: str | None
+    candidates: tuple[str, ...]
+    input_tokens: int
     output_token_count: int
-    request_latency: float
-    electricity_mix_zone: str | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
+    request_latency: float | None
+    datacenter_location: str | None
 
     def to_dict(self) -> dict:
         payload = {
             "provider": self.provider,
             "model_name": self.model_name,
-            "output_token_count": self.output_token_count,
-            "request_latency": self.request_latency,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_token_count,
         }
-        if self.electricity_mix_zone:
-            payload["electricity_mix_zone"] = self.electricity_mix_zone
+        if self.cache_read_tokens is not None:
+            payload["cache_read_tokens"] = self.cache_read_tokens
+        if self.cache_write_tokens is not None:
+            payload["cache_write_tokens"] = self.cache_write_tokens
+        if self.request_latency is not None:
+            payload["request_latency"] = self.request_latency
+        if self.datacenter_location:
+            payload["datacenter_location"] = self.datacenter_location
         return payload
 
 
@@ -219,17 +237,15 @@ class EcoLogitsLogger(CustomLogger):
             if sdk is None:
                 return kwargs, result
 
-            payload = self._build_payload(kwargs=kwargs, result=result, sdk=sdk)
+            payload = self._build_payload(kwargs=kwargs, result=result)
             if payload is None:
                 return kwargs, result
 
-            output = sdk.llm_impacts(
-                provider=payload.provider,
-                model_name=payload.model_name,
-                output_token_count=payload.output_token_count,
-                request_latency=payload.request_latency,
-                electricity_mix_zone=payload.electricity_mix_zone,
-            )
+            estimated = self._estimate(sdk=sdk, payload=payload)
+            if estimated is None:
+                return kwargs, result
+
+            payload, output = estimated
             if output.has_errors or output.energy is None:
                 verbose_logger.debug(
                     "EcoLogits: no impact estimation for model=%s provider=%s errors=%s",
@@ -258,6 +274,43 @@ class EcoLogitsLogger(CustomLogger):
             )
 
         return kwargs, result
+
+    @staticmethod
+    def _estimate(sdk: EcoLogitsSdk, payload: _CallPayload) -> tuple[_CallPayload, ImpactsOutput] | None:
+        """Try each candidate model ID until one registers.
+
+        Only ``model-not-registered`` errors advance to the next candidate;
+        anything else (zone errors, real estimations) wins immediately.
+        ``ValueError`` means litellm handed the SDK an out-of-contract number,
+        which the payload builder should already have normalized.
+        """
+        for candidate in payload.candidates:
+            try:
+                output = sdk.text_impacts(
+                    model_name=candidate,
+                    input_tokens=payload.input_tokens,
+                    output_tokens=payload.output_token_count,
+                    provider=payload.provider,
+                    cache_read_tokens=payload.cache_read_tokens,
+                    cache_write_tokens=payload.cache_write_tokens,
+                    datacenter_location=payload.datacenter_location,
+                    request_latency=payload.request_latency,
+                )
+            except ValueError as e:
+                verbose_logger.debug("EcoLogits: estimation rejected inputs for %s: %s", candidate, e)
+                return None
+            if output.has_errors and all(
+                getattr(error, "code", None) == "model-not-registered" for error in (output.errors or [])
+            ):
+                continue
+            return replace(payload, model_name=candidate), output
+
+        verbose_logger.debug(
+            "EcoLogits: no registered model among %s for provider=%s",
+            list(payload.candidates),
+            payload.provider,
+        )
+        return None
 
     @staticmethod
     def _attach_to_metadata(kwargs: dict, ecologits_data: object) -> None:
@@ -325,7 +378,7 @@ class EcoLogitsLogger(CustomLogger):
                 if bound in raw_value:
                     yield bound, raw_value[bound]
 
-    def _build_payload(self, kwargs: dict, result: object, sdk: EcoLogitsSdk) -> _CallPayload | None:
+    def _build_payload(self, kwargs: dict, result: object) -> _CallPayload | None:
         provider = kwargs.get("custom_llm_provider") or kwargs.get("litellm_params", {}).get("custom_llm_provider")
         ecologits_provider = ECOLOGITS_PROVIDER_MAP.get(provider) if isinstance(provider, str) else None
         if ecologits_provider is None:
@@ -335,57 +388,59 @@ class EcoLogitsLogger(CustomLogger):
             )
             return None
 
-        model_name = self._resolve_model_name(
+        candidates = self._build_candidates(
             model=kwargs.get("model"),
             result=result,
-            ecologits_provider=ecologits_provider,
-            sdk=sdk,
+            hosting_provider=ecologits_provider,
         )
-        output_token_count = self._extract_completion_tokens(result)
+        input_tokens, output_token_count, cache_read_tokens, cache_write_tokens = self._extract_token_counts(result)
         request_latency = self._extract_request_latency_seconds(kwargs)
 
-        if not model_name or output_token_count is None or request_latency is None:
+        if not candidates or input_tokens is None or output_token_count is None:
             return None
+
+        if (
+            cache_read_tokens is not None
+            and cache_write_tokens is not None
+            and cache_read_tokens + cache_write_tokens > input_tokens
+        ):
+            cache_read_tokens = None
+            cache_write_tokens = None
 
         return _CallPayload(
             provider=ecologits_provider,
-            model_name=model_name,
-            output_token_count=int(output_token_count),
-            request_latency=float(request_latency),
-            electricity_mix_zone=self._resolve_zone(kwargs),
+            model_name=None,
+            candidates=candidates,
+            input_tokens=input_tokens,
+            output_token_count=output_token_count,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            request_latency=request_latency,
+            datacenter_location=self._resolve_zone(kwargs),
         )
 
     @staticmethod
-    def _resolve_model_name(
-        model: object,
-        result: object,
-        ecologits_provider: str,
-        sdk: EcoLogitsSdk,
-    ) -> str | None:
-        """Find the registry name for this call, exact matches only.
+    def _build_candidates(model: object, result: object, hosting_provider: str) -> tuple[str, ...]:
+        """Namespaced EcoLogits model IDs to try, in order.
 
-        ``kwargs["model"]`` is tried with a single leading segment stripped
-        only when that segment names a litellm provider (so ``openai/gpt-4o``
-        resolves to ``gpt-4o`` while huggingface hub ids stay whole), then the
-        canonical id echoed back on the response. Anything the registry does
-        not know exactly is skipped; no fuzzy matching, no date-suffix cuts.
+        The SDK checks registration itself, so this only shapes IDs: one
+        leading litellm-provider prefix is stripped (only when that segment
+        names a mapped litellm provider), then a bare name is namespaced with
+        the hosting service. A remainder that already carries a namespace
+        (``zai/glm-5.3`` under mistralai) is kept whole — the SDK resolves
+        Mistral-hosted third-party deployments itself. The transform is
+        idempotent, so one candidate per source suffices.
         """
-        candidates: tuple[str, ...] = ()
-        if isinstance(model, str) and model:
-            prefix, sep, base = model.partition("/")
-            if sep and prefix in ECOLOGITS_PROVIDER_MAP:
-                candidates = (base, model)
-            else:
-                candidates = (model,)
-
-        response_model = getattr(result, "model", None)
-        if isinstance(response_model, str) and response_model not in candidates:
-            candidates += (response_model,)
-
-        return next(
-            (name for name in candidates if sdk.models.find_model(provider=ecologits_provider, model_name=name) is not None),
-            None,
-        )
+        candidates: list[str] = []
+        for source in (model, getattr(result, "model", None)):
+            if not isinstance(source, str) or not source:
+                continue
+            prefix, sep, base = source.partition("/")
+            stripped = base if sep and prefix in ECOLOGITS_PROVIDER_MAP else source
+            candidate = stripped if "/" in stripped else f"{hosting_provider}/{stripped}"
+            if candidate not in candidates:
+                candidates.append(candidate)
+        return tuple(candidates)
 
     def _resolve_zone(self, kwargs: dict) -> str | None:
         """Resolve the electricity-mix zone for this call.
@@ -413,9 +468,9 @@ class EcoLogitsLogger(CustomLogger):
 
     @staticmethod
     def _prometheus_zone_label(payload: _CallPayload, sdk: EcoLogitsSdk) -> str:
-        if payload.electricity_mix_zone:
-            return payload.electricity_mix_zone
-        provider_config = sdk.provider_config.get(payload.provider)
+        if payload.datacenter_location:
+            return payload.datacenter_location
+        provider_config = sdk.provider_config.get(_PROVIDER_CONFIG_KEYS.get(payload.provider, payload.provider))
         if provider_config is not None:
             return provider_config.datacenter_location
         return ECOLOGITS_DEFAULT_ZONE_LABEL
@@ -463,10 +518,17 @@ class EcoLogitsLogger(CustomLogger):
         return data
 
     @staticmethod
-    def _extract_completion_tokens(result: object) -> int | None:
+    def _extract_token_counts(result: object) -> tuple[int | None, int | None, int | None, int | None]:
+        """Pull ``(input_tokens, output_tokens, cache_read, cache_write)`` from the response usage.
+
+        ``prompt_tokens`` is litellm's normalized global input total, already
+        inclusive of cached tokens for every provider, which is exactly what
+        text_impacts expects for ``input_tokens``. Cache reads live on
+        ``prompt_tokens_details.cached_tokens`` (OpenAI shape) and cache writes
+        on its ``cache_write_tokens`` (Anthropic populates it).
+        """
         if result is None:
-            return None
-        usage = None
+            return None, None, None, None
         if isinstance(result, (litellm.ModelResponse, litellm.EmbeddingResponse)) and hasattr(result, "usage"):
             usage = result["usage"]
         elif isinstance(result, dict):
@@ -475,11 +537,30 @@ class EcoLogitsLogger(CustomLogger):
             usage = getattr(result, "usage", None)
 
         if usage is None:
-            return None
+            return None, None, None, None
 
-        if isinstance(usage, dict):
-            return usage.get("completion_tokens")
-        return getattr(usage, "completion_tokens", None)
+        def _attr_or_key(container: object, name: str) -> object:
+            if isinstance(container, dict):
+                return container.get(name)
+            return getattr(container, name, None)
+
+        input_tokens = _attr_or_key(usage, "prompt_tokens")
+        output_tokens = _attr_or_key(usage, "completion_tokens")
+        details = _attr_or_key(usage, "prompt_tokens_details")
+        cache_read_tokens = _attr_or_key(details, "cached_tokens") if details is not None else None
+        cache_write_tokens = _attr_or_key(details, "cache_write_tokens") if details is not None else None
+
+        def _as_count(value: object) -> int | None:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return None
+            return value
+
+        return (
+            _as_count(input_tokens),
+            _as_count(output_tokens),
+            _as_count(cache_read_tokens),
+            _as_count(cache_write_tokens),
+        )
 
     @staticmethod
     def _extract_request_latency_seconds(kwargs: dict) -> float | None:
@@ -491,9 +572,14 @@ class EcoLogitsLogger(CustomLogger):
             delta = end - start
         except TypeError:
             return None
+        seconds: float | None = None
         if hasattr(delta, "total_seconds"):
-            return delta.total_seconds()
-        try:
-            return float(delta)
-        except (TypeError, ValueError):
+            seconds = delta.total_seconds()
+        else:
+            try:
+                seconds = float(delta)
+            except (TypeError, ValueError):
+                return None
+        if seconds is None or not math.isfinite(seconds) or seconds <= 0:
             return None
+        return seconds
